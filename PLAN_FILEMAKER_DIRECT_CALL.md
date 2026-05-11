@@ -1,7 +1,7 @@
 # Implementation Plan: FileMaker Direct Call Webhooks
 
 **Feature:** Add a second webhook configuration mode that calls a FileMaker script directly
-(via OData or Data API) instead of an external URL.
+via OData instead of an external URL.
 
 **Status:** Planned — not yet implemented.
 
@@ -15,7 +15,7 @@
 FileMaker (record change)
     │
     │  POST  <app-host>/api/webhook-relay
-    │  Headers carry relay config (type, host, db, script, fields, credentials)
+    │  Headers carry relay config (host, db, script, fields, credentials)
     ▼
 React App — Relay Endpoint  (new: src/api/webhook-relay)
     │
@@ -23,11 +23,8 @@ React App — Relay Endpoint  (new: src/api/webhook-relay)
     │  extracts field values from OData payload
     │  builds FileMaker-compatible script call body
     │
-    ├──[OData]─────▶  POST /fmi/odata/v4/{db}/Script.{name}
-    │                  body: { "scriptParameterValue": { "fields": {...}, "meta": {...} } }
-    │
-    └──[Data API]──▶  POST /fmi/data/v1/databases/{db}/layouts/{layout}/script/{name}
-                       body: { "scriptParameter": { "fields": {...}, "meta": {...} } }
+    └──[OData]─────▶  POST /fmi/odata/v4/{db}/Script.{name}
+                       body: { "scriptParameterValue": { "fields": {...}, "meta": {...} } }
 ```
 
 FileMaker's webhook storage remains the **single source of truth**.  
@@ -41,10 +38,8 @@ When the app creates a "FileMaker Direct Call" webhook it injects these headers:
 
 | Header key          | Value                                  |
 |---------------------|----------------------------------------|
-| `X-FM-Type`         | `odata` or `data_api`                  |
 | `X-FM-Host`         | target FileMaker Server hostname/IP    |
 | `X-FM-Database`     | target database name                   |
-| `X-FM-Layout`       | layout name (Data API only)            |
 | `X-FM-Script`       | script name to call                    |
 | `X-FM-Fields`       | comma-separated list of fields to send |
 | `X-FM-Auth`         | `Basic <base64(user:pass)>`            |
@@ -87,23 +82,6 @@ The relay produces (OData script call):
 }
 ```
 
-Or for Data API:
-```json
-{
-  "scriptParameter": {
-    "fields": {
-      "first_name": "Joan",
-      "last_name":  "Miró",
-      "uuid":       "ABC-123"
-    },
-    "meta": {
-      "operation": "UPDATE",
-      "table":     "contact"
-    }
-  }
-}
-```
-
 Only the fields listed in `X-FM-Fields` are included. If the header is empty, all fields from the OData payload are forwarded (excluding OData system keys that start with `@`).
 
 ---
@@ -115,15 +93,11 @@ Only the fields listed in `X-FM-Fields` are included. If the header is empty, al
 
 Add:
 ```typescript
-export type WebhookCallbackType = 'external_url' | 'odata_direct' | 'data_api_direct'
-
-export type FileMakerApiType = 'odata' | 'data_api'
+export type WebhookCallbackType = 'external_url' | 'odata_direct'
 
 export interface FileMakerDirectCallConfig {
-  apiType:    FileMakerApiType
   host:       string
   database:   string
-  layout?:    string          // required for Data API
   scriptName: string
   username:   string
   password:   string
@@ -142,11 +116,10 @@ directConfig?:  FileMakerDirectCallConfig   // only when callbackType !== 'exter
 ### Step 2 — Webhook creation logic
 **File:** `src/services/filemaker.ts`
 
-In `createWebhook()`, when `params.callbackType` is `odata_direct` or `data_api_direct`:
+In `createWebhook()`, when `params.callbackType` is `odata_direct`:
 
 1. Set `webhook` URL to `<app-origin>/api/webhook-relay` (relative URL so it works in both dev and prod).
 2. Build the `X-FM-*` headers from `directConfig` and merge them with any user-supplied headers.
-3. Store `callbackType` as `X-FM-Type` in the headers so the relay and the UI can identify the webhook kind.
 
 ---
 
@@ -170,13 +143,12 @@ For **production**: add as an nginx `proxy_pass` target to a small Node/Express 
 ### Step 4 — New configuration dialog
 **New file:** `src/components/FileMakerDirectCallDialog.tsx`
 
-A two-tab dialog (tab 1 = OData, tab 2 = Data API). Each tab contains:
+A single form with the following fields:
 
 | Field            | Notes                                     |
 |------------------|-------------------------------------------|
 | Host             | FileMaker Server hostname or IP           |
 | Database         | Target database                           |
-| Layout           | (Data API tab only) layout name           |
 | Script name      | Name of the FileMaker script to call      |
 | Username         | FileMaker account with script privileges  |
 | Password         | Hidden input                              |
@@ -195,8 +167,7 @@ Add a **Callback Type** selector at the top of the form:
 
 ```
 ( ) External URL        — current form, unchanged
-( ) OData Direct Call   — opens FileMakerDirectCallDialog (OData tab)
-( ) Data API Direct Call — opens FileMakerDirectCallDialog (Data API tab)
+( ) OData Direct Call   — opens FileMakerDirectCallDialog
 ```
 
 When a direct-call type is selected, hide the `Webhook URL` and `Custom Headers` fields (they are auto-generated) and show the `FileMakerDirectCallDialog` fields inline instead.
@@ -206,11 +177,10 @@ When a direct-call type is selected, hide the `Webhook URL` and `Custom Headers`
 ### Step 6 — WebhookManager list view
 **File:** `src/components/WebhookManager.tsx`
 
-In the webhook card, detect `X-FM-Type` in the headers and render a badge:
+In the webhook card, detect if it's a direct-call webhook by checking for `X-FM-Host` header and render a badge:
 
 - No badge → External URL (current behaviour)
-- `odata` badge → "OData Direct"
-- `data_api` badge → "Data API Direct"
+- "OData Direct" badge → Direct OData call webhook
 
 Show the script name and target host in the card subtitle instead of the raw relay URL.
 
@@ -248,7 +218,6 @@ Production: add a `location /api/webhook-relay` block in nginx that forwards to 
 ## Verification Checklist
 
 - [ ] Create an OData Direct Call webhook — verify it appears in `Webhook.GetAll` with correct URL and headers
-- [ ] Create a Data API Direct Call webhook — same check
 - [ ] Manually invoke (`Webhook.Invoke`) — verify relay fires and script is called
 - [ ] Verify script receives `{ fields: {...}, meta: {...} }` as parameter
 - [ ] Verify field filtering: only fields listed in `X-FM-Fields` are forwarded
@@ -265,6 +234,5 @@ Production: add a `location /api/webhook-relay` block in nginx that forwards to 
 |------|-----------|
 | Credentials in webhook headers are Base64, not encrypted | Document clearly; plan a token-based auth in a follow-up |
 | Relay must be reachable from FileMaker Server | App must be deployed on a host that FileMaker can POST to; document network requirements |
-| Data API requires a layout name, not just a table | Add layout field in the Data API tab of the config form |
 | CORS: FileMaker POSTs to the relay, not a browser | No CORS issue; relay is server-to-server |
 | FileMaker may retry failed webhooks | Relay should be idempotent; script should handle duplicate calls gracefully |
